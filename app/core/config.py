@@ -1,12 +1,14 @@
 
-from typing import Literal
+from typing import Literal, Self
+from urllib.parse import unquote, urlsplit
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     DATABASE_URL: str
+    TEST_DATABASE_URL: str | None = None
 
     APP_ENV: Literal[
         "development",
@@ -60,7 +62,74 @@ class Settings(BaseSettings):
         gt=0,
     )
 
-    model_config = SettingsConfigDict(env_file=".env")
+    @model_validator(mode="after")
+    def validate_test_database(self) -> Self:
+        """Prevent testing from using the development database."""
+
+        if self.APP_ENV != "testing":
+            return self
+
+        if not self.TEST_DATABASE_URL:
+            raise ValueError(
+                "TEST_DATABASE_URL must be configured "
+                "when APP_ENV is testing."
+            )
+
+        try:
+            development_parts = urlsplit(self.DATABASE_URL)
+            test_parts = urlsplit(self.TEST_DATABASE_URL)
+
+            development_database = unquote(
+                development_parts.path.lstrip("/")
+            )
+            test_database = unquote(
+                test_parts.path.lstrip("/")
+            )
+
+        except ValueError:
+            raise ValueError(
+                "Invalid database URL configuration."
+            ) from None
+
+        if not test_parts.scheme.startswith("postgresql"):
+            raise ValueError(
+                "TEST_DATABASE_URL must use PostgreSQL."
+            )
+
+        if not test_parts.hostname or not test_database:
+            raise ValueError(
+                "Invalid TEST_DATABASE_URL."
+            )
+
+        if not test_database.endswith("_test"):
+            raise ValueError(
+                "Test database name must end with '_test'."
+            )
+
+        if test_database == development_database:
+            raise ValueError(
+                "Test database must be different "
+                "from development database."
+            )
+
+        return self
+
+    def get_database_url(self) -> str:
+        """Return the database URL for the active environment."""
+
+        if self.APP_ENV == "testing":
+            if not self.TEST_DATABASE_URL:
+                raise RuntimeError(
+                    "TEST_DATABASE_URL is not configured."
+                )
+
+            return self.TEST_DATABASE_URL
+
+        return self.DATABASE_URL
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+    )
 
 
 settings = Settings()

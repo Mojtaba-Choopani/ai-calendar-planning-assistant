@@ -14,7 +14,9 @@ from app.core.tokens import (
 )
 
 
-def make_test_token(**overrides) -> str:
+def _encode_test_token(**overrides) -> str:
+    """Create a signed JWT for negative validation tests."""
+
     now = datetime.now(timezone.utc)
 
     claims = {
@@ -36,7 +38,7 @@ def make_test_token(**overrides) -> str:
     )
 
 
-def test_access_token_round_trip():
+def test_access_token_round_trip() -> None:
     user_id = uuid.uuid4()
     session_id = uuid.uuid4()
 
@@ -51,14 +53,15 @@ def test_access_token_round_trip():
     assert claims["token_type"] == "access"
 
 
-def test_malformed_token_is_rejected():
+def test_malformed_token_is_rejected() -> None:
     with pytest.raises(TokenValidationError):
         decode_access_token("invalid-token")
 
 
-def test_expired_token_is_rejected():
+def test_expired_token_is_rejected() -> None:
     now = datetime.now(timezone.utc)
-    token = make_test_token(
+
+    token = _encode_test_token(
         iat=now - timedelta(minutes=10),
         exp=now - timedelta(seconds=1),
     )
@@ -67,8 +70,9 @@ def test_expired_token_is_rejected():
         decode_access_token(token)
 
 
-def test_wrong_signature_is_rejected():
+def test_wrong_signature_is_rejected() -> None:
     now = datetime.now(timezone.utc)
+
     claims = {
         "sub": str(uuid.uuid4()),
         "sid": str(uuid.uuid4()),
@@ -90,15 +94,15 @@ def test_wrong_signature_is_rejected():
         decode_access_token(token)
 
 
-def test_wrong_token_type_is_rejected():
-    token = make_test_token(token_type="refresh")
+def test_wrong_token_type_is_rejected() -> None:
+    token = _encode_test_token(token_type="refresh")
 
     with pytest.raises(TokenValidationError):
         decode_access_token(token)
 
 
-def test_invalid_user_id_is_rejected():
-    token = make_test_token(sub="not-a-uuid")
+def test_invalid_user_id_is_rejected() -> None:
+    token = _encode_test_token(sub="not-a-uuid")
 
     with pytest.raises(TokenValidationError):
         decode_access_token(token)

@@ -82,13 +82,17 @@ class OtpService:
         request_count = self.db.scalar(
             select(func.count(VerificationCode.id)).where(
                 VerificationCode.phone_number == phone_number,
+                VerificationCode.type == OTP_TYPE,
                 VerificationCode.created_at >= window_start,
             )
         ) or 0
 
         latest_request_at = self.db.scalar(
             select(VerificationCode.created_at)
-            .where(VerificationCode.phone_number == phone_number)
+            .where(
+                VerificationCode.phone_number == phone_number,
+                VerificationCode.type == OTP_TYPE,
+            )
             .order_by(VerificationCode.created_at.desc())
             .limit(1)
         )

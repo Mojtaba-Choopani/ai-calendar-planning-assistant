@@ -24,6 +24,7 @@ from app.application.services.otp_service import (
 )
 from app.infrastructure.database.dependency import get_db
 from app.infrastructure.notification.sms.factory import get_sms_provider
+from app.application.ports.sms_provider import SmsProvider
 from app.infrastructure.database.models.user import User
 
 
@@ -50,15 +51,17 @@ router = APIRouter()
     status_code=status.HTTP_202_ACCEPTED,
     summary="Request a phone verification code",
 )
+
 def request_otp(
     payload: OtpRequest,
     db: Session = Depends(get_db),
+    sms_provider: SmsProvider = Depends(get_sms_provider),
 ) -> OtpRequestResponse:
     """Request an OTP for phone registration or login."""
 
     service = OtpService(
         db=db,
-        sms_provider=get_sms_provider(),
+        sms_provider=sms_provider,
     )
 
     try:
@@ -85,7 +88,6 @@ def request_otp(
     return OtpRequestResponse(
         message="If the request is eligible, a verification code will be sent."
     )
-
 
 @router.post(
     "/otp/verify",
