@@ -175,7 +175,10 @@ def api_client(db_session, fake_sms_provider):
     )
 
     try:
-        with TestClient(app) as client:
+        with TestClient(
+            app,
+            client=("192.0.2.10", 50000),
+        ) as client:
             yield client
 
     finally:

@@ -4,7 +4,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
+from pydantic import SecretStr
 
 class Settings(BaseSettings):
     DATABASE_URL: str
@@ -44,6 +44,27 @@ class Settings(BaseSettings):
         default=5,
         ge=1,
         le=10,
+    )
+    # IP-based rate limiting
+    RATE_LIMIT_HASH_SECRET: SecretStr = Field(
+        min_length=32,
+    )
+
+    OTP_IP_MAX_REQUESTS_PER_WINDOW: int = Field(
+        default=20,
+        ge=1,
+        le=500,
+    )
+
+    OTP_IP_REQUEST_WINDOW_SECONDS: int = Field(
+        default=900,
+        ge=60,
+    )
+
+    OTP_IP_LOCK_TIMEOUT_MS: int = Field(
+        default=2000,
+        ge=100,
+        le=10000,
     )
 
     # Access-token security

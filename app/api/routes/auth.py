@@ -21,6 +21,7 @@ from app.application.services.otp_service import (
     OtpDeliveryFailedError,
     OtpRequestThrottledError,
     OtpService,
+    InvalidClientIPAddressError,
 )
 from app.infrastructure.database.dependency import get_db
 from app.infrastructure.notification.sms.factory import get_sms_provider
@@ -54,18 +55,29 @@ router = APIRouter()
 
 def request_otp(
     payload: OtpRequest,
+    request: Request,
     db: Session = Depends(get_db),
     sms_provider: SmsProvider = Depends(get_sms_provider),
 ) -> OtpRequestResponse:
     """Request an OTP for phone registration or login."""
 
+    if request.client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to determine client address.",
+        )
+
+    client_ip = request.client.host
     service = OtpService(
         db=db,
         sms_provider=sms_provider,
     )
 
     try:
-        service.request_code(payload.phone_number)
+        service.request_code(
+            payload.phone_number,
+            client_ip=client_ip,
+        )
 
     except InvalidPhoneNumberError as exc:
         raise HTTPException(
@@ -83,6 +95,11 @@ def request_otp(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Verification code could not be sent. Try again later.",
+        ) from None
+    except InvalidClientIPAddressError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to determine client address.",
         ) from None
 
     return OtpRequestResponse(

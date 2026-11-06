@@ -15,7 +15,7 @@ from app.application.services.otp_service import OtpService
 from app.infrastructure.database.models.user import VerificationCode
 from app.infrastructure.database.session import SessionLocal
 from app.infrastructure.notification.sms.factory import get_sms_provider
-
+from app.core.ip_fingerprint import fingerprint_ip
 
 TEST_PHONE = "+999123456789"
 
@@ -30,7 +30,10 @@ def main() -> None:
                 sms_provider=get_sms_provider(),
             )
 
-            service.request_code(TEST_PHONE)
+            service.request_code(
+                TEST_PHONE,
+                client_ip="192.0.2.10",
+            )
 
             record = db.scalar(
                 select(VerificationCode)
@@ -42,6 +45,11 @@ def main() -> None:
             )
 
             assert record is not None, "OTP record was not saved"
+            assert record.request_ip_hash is not None
+
+            assert record.request_ip_hash == fingerprint_ip(
+                "192.0.2.10"
+            )
             assert record.user_id is None, "Unexpected user was linked"
             assert len(record.code_hash) == 64, "Invalid HMAC digest"
             assert record.attempts_count == 0

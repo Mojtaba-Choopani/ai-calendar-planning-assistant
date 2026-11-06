@@ -15,6 +15,10 @@ from app.infrastructure.database.models.user import (
     VerificationCode,
 )
 
+from app.core.ip_fingerprint import (
+    InvalidIPAddressError,
+    fingerprint_ip,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +35,10 @@ class OtpRequestThrottledError(Exception):
 
 class OtpDeliveryFailedError(Exception):
     """Raised when the SMS provider fails to deliver an OTP."""
+
+
+class InvalidClientIPAddressError(ValueError):
+    """Raised when the client IP address is unavailable or invalid."""
 
 
 def normalize_phone_number(phone_number: str) -> str:
@@ -69,88 +77,154 @@ class OtpService:
         # Database columns currently use timezone-naive timestamps.
         return datetime.now(timezone.utc).replace(tzinfo=None)
 
-    def request_code(self, phone_number: str) -> None:
-        """Create and send an OTP without revealing account existence."""
+    def request_code(
+        self,
+        phone_number: str,
+        *,
+        client_ip: str,
+    ) -> None:
+        """
+        Create and send an OTP without revealing account existence.
+
+        PostgreSQL transaction-level advisory locks serialize
+        OTP requests for the same phone number.
+        """
 
         phone_number = normalize_phone_number(phone_number)
-        now = self._now()
-
-        window_start = now - timedelta(
-            seconds=settings.OTP_REQUEST_WINDOW_SECONDS
-        )
-
-        request_count = self.db.scalar(
-            select(func.count(VerificationCode.id)).where(
-                VerificationCode.phone_number == phone_number,
-                VerificationCode.type == OTP_TYPE,
-                VerificationCode.created_at >= window_start,
-            )
-        ) or 0
-
-        latest_request_at = self.db.scalar(
-            select(VerificationCode.created_at)
-            .where(
-                VerificationCode.phone_number == phone_number,
-                VerificationCode.type == OTP_TYPE,
-            )
-            .order_by(VerificationCode.created_at.desc())
-            .limit(1)
-        )
-
-        if latest_request_at is not None:
-            cooldown_elapsed = (
-                now - latest_request_at
-            ).total_seconds()
-
-            if cooldown_elapsed < settings.OTP_RESEND_COOLDOWN_SECONDS:
-                raise OtpRequestThrottledError
-
-        if request_count >= settings.OTP_MAX_REQUESTS_PER_WINDOW:
-            raise OtpRequestThrottledError
-
-        user = self.db.scalar(
-            select(User).where(User.phone_number == phone_number)
-        )
-
-        # Revoke all previously active codes for this phone number.
-        self.db.execute(
-            update(VerificationCode)
-            .where(
-                VerificationCode.phone_number == phone_number,
-                VerificationCode.type == OTP_TYPE,
-                VerificationCode.used_at.is_(None),
-                VerificationCode.revoked_at.is_(None),
-            )
-            .values(revoked_at=now)
-        )
-
-        code = generate_otp_code()
-
-        verification_code = VerificationCode(
-            user_id=user.id if user is not None else None,
-            phone_number=phone_number,
-            type=OTP_TYPE,
-            code_hash=hash_otp_code(
-                phone_number=phone_number,
-                code=code,
-                otp_type=OTP_TYPE,
-            ),
-            expires_at=now + timedelta(
-                seconds=settings.OTP_TTL_SECONDS
-            ),
-            attempts_count=0,
-            created_at=now,
-        )
 
         try:
+            request_ip_hash = fingerprint_ip(client_ip)
+
+        except InvalidIPAddressError:
+            raise InvalidClientIPAddressError(
+                "A valid client IP address is required."
+            ) from None
+
+        lock_key = f"{OTP_TYPE}:{phone_number}"
+
+        try:
+            # --------------------------------------------------
+            # 1. Acquire a transaction-level advisory lock.
+            # --------------------------------------------------
+
+            lock_acquired = self.db.scalar(
+                select(
+                    func.pg_try_advisory_xact_lock(
+                        func.hashtextextended(lock_key, 0)
+                    )
+                )
+            )
+
+            if not lock_acquired:
+                raise OtpRequestThrottledError
+
+            # --------------------------------------------------
+            # 2. Check request limits.
+            # --------------------------------------------------
+
+            now = self._now()
+
+            window_start = now - timedelta(
+                seconds=settings.OTP_REQUEST_WINDOW_SECONDS
+            )
+
+            request_count = self.db.scalar(
+                select(func.count(VerificationCode.id)).where(
+                    VerificationCode.phone_number == phone_number,
+                    VerificationCode.type == OTP_TYPE,
+                    VerificationCode.created_at >= window_start,
+                )
+            ) or 0
+
+            latest_request_at = self.db.scalar(
+                select(VerificationCode.created_at)
+                .where(
+                    VerificationCode.phone_number == phone_number,
+                    VerificationCode.type == OTP_TYPE,
+                )
+                .order_by(VerificationCode.created_at.desc())
+                .limit(1)
+            )
+
+            if latest_request_at is not None:
+                cooldown_elapsed = (
+                    now - latest_request_at
+                ).total_seconds()
+
+                if (
+                    cooldown_elapsed
+                    < settings.OTP_RESEND_COOLDOWN_SECONDS
+                ):
+                    raise OtpRequestThrottledError
+
+            if request_count >= settings.OTP_MAX_REQUESTS_PER_WINDOW:
+                raise OtpRequestThrottledError
+
+            # --------------------------------------------------
+            # 3. Find the associated user.
+            # --------------------------------------------------
+
+            user = self.db.scalar(
+                select(User).where(
+                    User.phone_number == phone_number
+                )
+            )
+
+            # --------------------------------------------------
+            # 4. Revoke previous active OTP codes.
+            # --------------------------------------------------
+
+            self.db.execute(
+                update(VerificationCode)
+                .where(
+                    VerificationCode.phone_number == phone_number,
+                    VerificationCode.type == OTP_TYPE,
+                    VerificationCode.used_at.is_(None),
+                    VerificationCode.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
+
+            # --------------------------------------------------
+            # 5. Generate and persist a new OTP.
+            # --------------------------------------------------
+
+            code = generate_otp_code()
+
+            verification_code = VerificationCode(
+                user_id=user.id if user is not None else None,
+                phone_number=phone_number,
+                request_ip_hash=request_ip_hash,
+                type=OTP_TYPE,
+                code_hash=hash_otp_code(
+                    phone_number=phone_number,
+                    code=code,
+                    otp_type=OTP_TYPE,
+                ),
+                expires_at=now + timedelta(
+                    seconds=settings.OTP_TTL_SECONDS
+                ),
+                attempts_count=0,
+                created_at=now,
+            )
             self.db.add(verification_code)
+
             self.db.commit()
-        except SQLAlchemyError:
+
+        except OtpRequestThrottledError:
+            # Release the transaction-level advisory lock.
             self.db.rollback()
             raise
 
-        # Persist first so a delivery failure still counts toward
-        # the request limit and can be audited.
+        except Exception:
+            # Roll back on database or unexpected failures.
+            self.db.rollback()
+            raise
+
+        # ------------------------------------------------------
+        # 6. Send SMS outside the database transaction.
+        # ------------------------------------------------------
+
         try:
             self.sms_provider.send(
                 to=phone_number,
@@ -160,6 +234,7 @@ class OtpService:
                     f"{settings.OTP_TTL_SECONDS // 60} minutes."
                 ),
             )
+
         except Exception:
             logger.error(
                 "OTP delivery failed using provider %s",
@@ -169,8 +244,12 @@ class OtpService:
             try:
                 verification_code.revoked_at = self._now()
                 self.db.commit()
+
             except SQLAlchemyError:
                 self.db.rollback()
-                logger.exception("Could not revoke undelivered OTP")
+
+                logger.exception(
+                    "Could not revoke undelivered OTP"
+                )
 
             raise OtpDeliveryFailedError from None

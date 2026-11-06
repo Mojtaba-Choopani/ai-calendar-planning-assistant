@@ -225,11 +225,17 @@ class VerificationCode(Base):
     __tablename__ = "verification_codes"
 
     __table_args__ = (
-        Index(
-            "ix_verification_codes_phone_created_at",
-            "phone_number",
-            "created_at",
-        ),
+    Index(
+        "ix_verification_codes_phone_created_at",
+        "phone_number",
+        "created_at",
+    ),
+    Index(
+        "ix_verification_codes_ip_type_created_at",
+        "request_ip_hash",
+        "type",
+        "created_at",
+    ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -252,6 +258,11 @@ class VerificationCode(Base):
     phone_number: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
+    )
+
+    request_ip_hash: Mapped[str | None] = mapped_column(
+    String(64),
+    nullable=True,
     )
 
     type: Mapped[str] = mapped_column(
