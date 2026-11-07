@@ -1,6 +1,7 @@
 
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select, update
@@ -77,6 +78,44 @@ class OtpService:
         # Database columns currently use timezone-naive timestamps.
         return datetime.now(timezone.utc).replace(tzinfo=None)
 
+    def _acquire_ip_advisory_lock(
+        self,
+        request_ip_hash: str,
+    ) -> None:
+        """
+        Acquire a transaction-level advisory lock for an IP.
+
+        Wait up to the configured timeout.
+        The lock remains active until transaction commit or rollback.
+        """
+
+        lock_key = f"{OTP_TYPE}:ip:{request_ip_hash}"
+
+        timeout_seconds = (
+            settings.OTP_IP_LOCK_TIMEOUT_MS / 1000
+        )
+
+        deadline = time.monotonic() + timeout_seconds
+
+        while True:
+            lock_acquired = self.db.scalar(
+                select(
+                    func.pg_try_advisory_xact_lock(
+                        func.hashtextextended(lock_key, 0)
+                    )
+                )
+            )
+
+            if lock_acquired:
+                return
+
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                raise OtpRequestThrottledError
+
+            time.sleep(min(0.05, remaining))
+
     def request_code(
         self,
         phone_number: str,
@@ -104,25 +143,51 @@ class OtpService:
 
         try:
             # --------------------------------------------------
-            # 1. Acquire a transaction-level advisory lock.
+            # 1. Acquire IP advisory lock.
             # --------------------------------------------------
 
-            lock_acquired = self.db.scalar(
+            self._acquire_ip_advisory_lock(request_ip_hash)
+
+            # --------------------------------------------------
+            # 2. Check IP request limit.
+            # --------------------------------------------------
+            now = self._now()
+
+            ip_window_start = now - timedelta(
+                seconds=settings.OTP_IP_REQUEST_WINDOW_SECONDS
+            )
+
+            ip_request_count = self.db.scalar(
+                select(func.count(VerificationCode.id)).where(
+                    VerificationCode.request_ip_hash == request_ip_hash,
+                    VerificationCode.type == OTP_TYPE,
+                    VerificationCode.created_at >= ip_window_start,
+                )
+            ) or 0
+
+            if ip_request_count >= settings.OTP_IP_MAX_REQUESTS_PER_WINDOW:
+                raise OtpRequestThrottledError
+
+            # --------------------------------------------------
+            # 3. Acquire phone advisory lock.
+            # --------------------------------------------------
+
+            phone_lock_key = f"{OTP_TYPE}:phone:{phone_number}"
+
+            phone_lock_acquired = self.db.scalar(
                 select(
                     func.pg_try_advisory_xact_lock(
-                        func.hashtextextended(lock_key, 0)
+                        func.hashtextextended(phone_lock_key, 0)
                     )
                 )
             )
 
-            if not lock_acquired:
+            if not phone_lock_acquired:
                 raise OtpRequestThrottledError
 
             # --------------------------------------------------
-            # 2. Check request limits.
+            # 4. Check phone request limits.
             # --------------------------------------------------
-
-            now = self._now()
 
             window_start = now - timedelta(
                 seconds=settings.OTP_REQUEST_WINDOW_SECONDS
